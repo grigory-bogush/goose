@@ -16,13 +16,17 @@ try {
 } catch {
   process.exit(0);
 }
-const appDir = electronBin.slice(0, electronBin.indexOf('.app/') + 4);
+const appEnd = electronBin.indexOf('.app/');
+if (appEnd < 0) process.exit(0);
+const appDir = electronBin.slice(0, appEnd + 4);
 const plist = path.join(appDir, 'Contents', 'Info.plist');
 if (!fs.existsSync(plist)) process.exit(0);
 
 const read = (key) => {
   try {
-    return execFileSync('/usr/libexec/PlistBuddy', ['-c', `Print :${key}`, plist]).toString().trim();
+    return execFileSync('/usr/libexec/PlistBuddy', ['-c', `Print :${key}`, plist])
+      .toString()
+      .trim();
   } catch {
     return null;
   }
@@ -32,7 +36,18 @@ const write = (key, value) => {
   execFileSync('/usr/libexec/PlistBuddy', ['-c', cmd, plist]);
 };
 
-if (read('CFBundleName') === NAME && read('CFBundleDisplayName') === NAME) process.exit(0);
+// Done only if the signature is still valid too: a re-sign that failed last time would leave an app macOS kills.
+const signatureValid = () => {
+  try {
+    execFileSync('codesign', ['--verify', appDir], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+};
+if (read('CFBundleName') === NAME && read('CFBundleDisplayName') === NAME && signatureValid()) {
+  process.exit(0);
+}
 
 write('CFBundleName', NAME);
 write('CFBundleDisplayName', NAME);
