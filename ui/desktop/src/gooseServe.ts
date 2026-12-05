@@ -136,10 +136,7 @@ const appendErrorTail = (target: string[], lines: string[], maxLines = 100): voi
 const CERT_FINGERPRINT_PREFIX = 'GOOSED_CERT_FINGERPRINT=';
 const TLS_FINGERPRINT_TIMEOUT_MS = 5000;
 
-const fetchStatus = async (
-  statusUrl: string,
-  readinessFetch: ReadinessFetch
-): Promise<boolean> => {
+const fetchStatus = async (statusUrl: string, readinessFetch: ReadinessFetch): Promise<boolean> => {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 1000);
 
@@ -286,6 +283,21 @@ const withStartupDiagnosticsPath = (
   return `${message} Startup diagnostics: ${startupDiagnosticsPath}`;
 };
 
+// A key file as MD Viewer writes it: the key alone, maybe as `export OPENAI_API_KEY=…` or in quotes.
+const readOpenAiKeyFile = (file: string): string | null => {
+  try {
+    const raw = fs.readFileSync(file, 'utf8').trim();
+    const key = raw
+      .replace(/^(?:export\s+)?OPENAI_API_KEY\s*=\s*/, '')
+      .trim()
+      .replace(/^(["'])(.*)\1$/, '$2')
+      .trim();
+    return key && !/\s/.test(key) ? key : null;
+  } catch {
+    return null;
+  }
+};
+
 const buildGooseServeEnv = (
   serverSecret: string,
   binaryPath: string,
@@ -305,6 +317,13 @@ const buildGooseServeEnv = (
       .filter(Boolean)
       .join(path.delimiter),
   };
+
+  // The OpenAI key for voice dictation: $OPENAI_API_KEY when the app has it (started from a shell), else the same
+  // key file MD Viewer reads, ~/.config/openai/api_key. A Dock-launched app does not see ~/.zshrc exports.
+  if (!env.OPENAI_API_KEY) {
+    const key = readOpenAiKeyFile(path.join(homeDir, '.config', 'openai', 'api_key'));
+    if (key) env.OPENAI_API_KEY = key;
+  }
 
   if (process.platform === 'win32') {
     env.USERPROFILE = homeDir;
