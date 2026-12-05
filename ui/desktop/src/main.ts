@@ -398,7 +398,10 @@ app.on('certificate-error', (event, _webContents, url, _error, certificate, call
 // Dev mode: GOOSE_DEV_REMOTE_DEBUG_PORT opens the Chrome DevTools protocol on 127.0.0.1, so a script or an agent can
 // drive and screenshot the live window.
 if (!app.isPackaged && /^\d+$/.test(process.env.GOOSE_DEV_REMOTE_DEBUG_PORT || '')) {
-  app.commandLine.appendSwitch('remote-debugging-port', process.env.GOOSE_DEV_REMOTE_DEBUG_PORT as string);
+  app.commandLine.appendSwitch(
+    'remote-debugging-port',
+    process.env.GOOSE_DEV_REMOTE_DEBUG_PORT as string
+  );
   app.commandLine.appendSwitch('remote-debugging-address', '127.0.0.1');
 }
 
@@ -1914,13 +1917,23 @@ ipcMain.handle('directory-chooser', async () => {
 });
 
 // Path picker (ported from MD Viewer): what a typed path is, a folder's entries for completion, and a path on the
-// clipboard. Names and kinds only, never file contents.
-ipcMain.handle('path-info', (_event, p: string) => {
+// clipboard. Names and kinds only, never file contents. Async, since it runs on each keystroke and a slow volume must
+// not freeze the main process; only regular app windows may call it, like the other local file access.
+const isDirectory = async (p: string): Promise<boolean> => {
+  try {
+    return (await fs.stat(p)).isDirectory();
+  } catch {
+    return false;
+  }
+};
+
+ipcMain.handle('path-info', async (event, p: string) => {
+  requireRegularRendererWindow(event);
   if (typeof p !== 'string' || !path.isAbsolute(p))
     return { abs: String(p), kind: 'missing', deepest: os.homedir(), missing: '' };
   const abs = path.resolve(p);
   try {
-    return { abs, kind: fsSync.statSync(abs).isDirectory() ? 'dir' : 'file' };
+    return { abs, kind: (await fs.stat(abs)).isDirectory() ? 'dir' : 'file' };
   } catch {
     // Missing: the deepest folder that exists, and the first segment under it that does not.
     let dir = abs;
@@ -1929,21 +1942,18 @@ ipcMain.handle('path-info', (_event, p: string) => {
       const up = path.dirname(dir);
       missing = path.basename(dir);
       dir = up;
-      try {
-        if (fsSync.statSync(up).isDirectory()) break;
-      } catch {
-        // keep going up
-      }
+      if (await isDirectory(up)) break;
     }
     return { abs, kind: 'missing', deepest: dir, missing };
   }
 });
 
-ipcMain.handle('list-dir', (_event, p: string) => {
+ipcMain.handle('list-dir', async (event, p: string) => {
+  requireRegularRendererWindow(event);
   if (typeof p !== 'string' || !path.isAbsolute(p)) return [];
   let entries: fsSync.Dirent[];
   try {
-    entries = fsSync.readdirSync(p, { withFileTypes: true });
+    entries = await fs.readdir(p, { withFileTypes: true });
   } catch {
     return [];
   }
@@ -1952,7 +1962,7 @@ ipcMain.handle('list-dir', (_event, p: string) => {
     let dir = e.isDirectory();
     if (e.isSymbolicLink()) {
       try {
-        dir = fsSync.statSync(path.join(p, e.name)).isDirectory();
+        dir = (await fs.stat(path.join(p, e.name))).isDirectory();
       } catch {
         continue;
       }
@@ -1964,20 +1974,25 @@ ipcMain.handle('list-dir', (_event, p: string) => {
 
 ipcMain.handle('home-dir', () => os.homedir());
 
-ipcMain.handle('clipboard-path', async () => {
+// Only text shaped like a path (/…, ~…, file://…, maybe quoted), so the renderer never gets other clipboard text.
+ipcMain.handle('clipboard-path', async (event) => {
+  requireRegularRendererWindow(event);
   const text = (await clipboard.readText()).trim();
-  return text && !text.includes('\n') && text.length < 4096 ? text : null;
+  return text && !text.includes('\n') && text.length < 4096 && /^["']?(\/|~|file:\/\/)/i.test(text)
+    ? text
+    : null;
 });
 
 ipcMain.handle('browse-directory', async (event, from: string | null) => {
-  const senderWindow = BrowserWindow.fromWebContents(event.sender) ?? undefined;
+  const senderWindow = requireRegularRendererWindow(event);
   const options: OpenDialogOptions = {
     properties: ['openDirectory', 'createDirectory'],
-    defaultPath: from && path.isAbsolute(from) && fsSync.existsSync(from) ? from : os.homedir(),
+    defaultPath:
+      typeof from === 'string' && path.isAbsolute(from) && (await isDirectory(from))
+        ? from
+        : os.homedir(),
   };
-  const result = senderWindow
-    ? await dialog.showOpenDialog(senderWindow, options)
-    : await dialog.showOpenDialog(options);
+  const result = await dialog.showOpenDialog(senderWindow, options);
   return result.canceled ? null : (result.filePaths[0] ?? null);
 });
 
