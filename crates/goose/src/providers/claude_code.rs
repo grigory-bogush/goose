@@ -235,6 +235,37 @@ impl CliProcess {
         exchange_control(&mut self.stdin, &mut self.reader, &request_id, body).await
     }
 
+    /// Sends `initialize`. On failure the process is of no further use: it is killed and what it wrote to stderr
+    /// (for example "No conversation found") goes into the error, which otherwise only says the CLI exited.
+    async fn initialize(&mut self) -> Result<(), ProviderError> {
+        let Err(e) = self
+            .send_control_request(ControlRequestBody::Initialize)
+            .await
+        else {
+            return Ok(());
+        };
+        let _ = self.child.start_kill();
+        // The CLI's own children (MCP servers) may keep stderr open, so do not wait for it long.
+        let stderr =
+            match tokio::time::timeout(std::time::Duration::from_secs(1), &mut self.stderr_handle)
+                .await
+            {
+                Ok(Ok(output)) => output,
+                _ => String::new(),
+            };
+        let stderr = stderr.trim();
+        if stderr.is_empty() {
+            return Err(e);
+        }
+        let tail: String = {
+            let chars: Vec<char> = stderr.chars().collect();
+            chars[chars.len().saturating_sub(500)..].iter().collect()
+        };
+        Err(ProviderError::RequestFailed(format!(
+            "{e} (Claude CLI stderr: {tail})"
+        )))
+    }
+
     async fn send_set_model(&mut self, model: &str) -> Result<(), ProviderError> {
         if model == self.current_model {
             return Ok(());
@@ -438,12 +469,14 @@ impl ClaudeCodeProvider {
         Ok(system_prompt_file)
     }
 
-    async fn spawn_process(
+    /// Starts the CLI and returns it with whether the permission control protocol is on. Fails only when the CLI
+    /// cannot be started at all (no binary, no temp file), which other flags would not change.
+    fn launch_process(
         &self,
         model: &ModelConfig,
         filtered_system: &str,
         session: Option<CliSession>,
-    ) -> Result<CliProcess, ProviderError> {
+    ) -> Result<(CliProcess, bool), ProviderError> {
         let mut cmd = self.build_stream_json_command();
         if let Some(session) = session {
             session.apply(&mut cmd);
@@ -487,7 +520,7 @@ impl ClaudeCodeProvider {
             output
         });
 
-        let mut process = CliProcess {
+        let process = CliProcess {
             child,
             stdin: Box::new(stdin),
             reader: BufReader::new(Box::new(stdout)),
@@ -498,15 +531,22 @@ impl ClaudeCodeProvider {
             needs_drain: false,
             _system_prompt_file: system_prompt_file,
         };
+        Ok((process, control_protocol_enabled))
+    }
 
+    async fn spawn_process(
+        &self,
+        model: &ModelConfig,
+        filtered_system: &str,
+        session: Option<CliSession>,
+    ) -> Result<CliProcess, ProviderError> {
+        let (mut process, control_protocol_enabled) =
+            self.launch_process(model, filtered_system, session)?;
         // With a session flag, initialize also tells whether the CLI took it: it exits at once on a `--resume` it
         // cannot find or a `--session-id` already in use, and the request then fails.
         if control_protocol_enabled || session.is_some() {
-            process
-                .send_control_request(ControlRequestBody::Initialize)
-                .await?;
+            process.initialize().await?;
         }
-
         Ok(process)
     }
 
@@ -540,11 +580,11 @@ impl ClaudeCodeProvider {
                 .await;
         };
         for attempt in [first, first.flipped()] {
-            match self
-                .spawn_process(model_config, filtered_system, Some(attempt))
-                .await
-            {
-                Ok(process) => return Ok(process),
+            // A CLI that cannot be started at all fails the same way with any flag: report that at once.
+            let (mut process, _) =
+                self.launch_process(model_config, filtered_system, Some(attempt))?;
+            match process.initialize().await {
+                Ok(()) => return Ok(process),
                 Err(e) => {
                     tracing::warn!(?attempt, error = %e, "Claude CLI did not take the session flag")
                 }
@@ -1550,28 +1590,41 @@ mod tests {
         assert_eq!(args, ["--resume", &id.to_string()]);
     }
 
-    /// A fake CLI that, like the real one, exits at once on `--resume` of a session it does not have, and answers
-    /// control requests otherwise. It logs its arguments so the test sees which flag won.
-    #[tokio::test]
-    async fn spawn_falls_back_to_a_new_cli_session_when_resume_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("args.log");
-        let cli = dir.path().join("fake-claude");
+    /// A fake CLI that logs its arguments (so a test sees which flag won), exits at once with "No conversation
+    /// found" when its arguments contain any of `refused_flags` (like the real one on an unknown `--resume`), and
+    /// answers control requests otherwise.
+    #[cfg(unix)]
+    fn write_fake_cli(dir: &Path, refused_flags: &[&str]) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let log = dir.join("args.log");
+        let cli = dir.join("fake-claude");
+        let refuse: String = refused_flags
+            .iter()
+            .map(|flag| {
+                format!(
+                    "case \" $* \" in *\" {flag} \"*) echo 'No conversation found' >&2; exit 1;; esac\n"
+                )
+            })
+            .collect();
         std::fs::write(
             &cli,
             format!(
-                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \" $* \" in *\" --resume \"*) echo 'No conversation found' >&2; exit 1;; esac\n\
+                "#!/bin/sh\necho \"$*\" >> '{}'\n{refuse}\
                  while IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"request_id\":\"\\([^\"]*\\)\".*/\\1/p')\n  \
                  printf '{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"%s\"}}}}\\n' \"$id\"\ndone\n",
                 log.display()
             ),
         )
         .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (cli, log)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_falls_back_to_a_new_cli_session_when_resume_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cli, log) = write_fake_cli(dir.path(), &["--resume"]);
 
         let mut provider = make_provider();
         provider.command = cli;
@@ -1591,6 +1644,73 @@ mod tests {
             calls[1].contains(&format!("--session-id {id}")),
             "{calls:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_runs_without_a_cli_session_when_both_flags_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cli, log) = write_fake_cli(dir.path(), &["--resume", "--session-id"]);
+
+        let mut provider = make_provider();
+        provider.command = cli;
+        let id = cli_session_uuid("goose-session").unwrap();
+        let model = ModelConfig::new("default");
+        let process = provider
+            .spawn_attached(&model, "system", Some(CliSession::New(id)))
+            .await
+            .expect("falls back to no session flag");
+        // Without a session flag nothing waits for the CLI to start (in Auto mode): wait for it to log its line.
+        let mut process = process;
+        process.initialize().await.expect("the fake CLI answers");
+        drop(process);
+
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let calls: Vec<_> = calls.lines().collect();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(calls[0].contains("--session-id"), "{calls:?}");
+        assert!(calls[1].contains("--resume"), "{calls:?}");
+        assert!(
+            !calls[2].contains("--resume") && !calls[2].contains("--session-id"),
+            "{calls:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refused_session_flag_error_carries_cli_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cli, _log) = write_fake_cli(dir.path(), &["--resume"]);
+
+        let mut provider = make_provider();
+        provider.command = cli;
+        let id = cli_session_uuid("goose-session").unwrap();
+        let err = provider
+            .spawn_process(
+                &ModelConfig::new("default"),
+                "system",
+                Some(CliSession::Resume(id)),
+            )
+            .await
+            .expect_err("the fake CLI refuses --resume");
+        assert!(err.to_string().contains("No conversation found"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn spawn_does_not_retry_session_flags_when_the_cli_cannot_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = make_provider();
+        provider.command = dir.path().join("no-such-claude");
+        let id = cli_session_uuid("goose-session").unwrap();
+        let err = provider
+            .spawn_attached(
+                &ModelConfig::new("default"),
+                "system",
+                Some(CliSession::Resume(id)),
+            )
+            .await
+            .expect_err("there is no CLI");
+        assert!(err.to_string().contains("Failed to spawn"), "{err}");
     }
 
     #[test]
