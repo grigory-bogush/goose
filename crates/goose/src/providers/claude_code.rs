@@ -272,6 +272,9 @@ pub struct ClaudeCodeProvider {
         Arc<tokio::sync::Mutex<HashMap<String, oneshot::Sender<PermissionConfirmation>>>>,
     #[serde(skip)]
     initial_mode: tokio::sync::Mutex<Option<GooseMode>>,
+    /// The session's working directory: the CLI runs there, not in goose serve's own directory.
+    #[serde(skip)]
+    working_dir: Option<PathBuf>,
 }
 
 impl ClaudeCodeProvider {
@@ -333,6 +336,9 @@ impl ClaudeCodeProvider {
     fn build_stream_json_command(&self) -> Command {
         let mut cmd = Command::new(&self.command);
         configure_subprocess(&mut cmd);
+        if let Some(dir) = self.working_dir.as_ref().filter(|d| d.is_dir()) {
+            cmd.current_dir(dir);
+        }
         // Allow goose to run inside a Claude Code session.
         cmd.env_remove("CLAUDECODE");
         cmd.arg("--input-format")
@@ -651,8 +657,26 @@ impl ProviderDef for ClaudeCodeProvider {
 
     fn from_env(
         extensions: Vec<ExtensionConfig>,
-        _tls_config: Option<crate::providers::api_client::TlsConfig>,
+        tls_config: Option<crate::providers::api_client::TlsConfig>,
     ) -> BoxFuture<'static, Result<Self::Provider>> {
+        Self::build(extensions, None, tls_config)
+    }
+
+    fn from_env_with_working_dir(
+        extensions: Vec<ExtensionConfig>,
+        working_dir: PathBuf,
+        tls_config: Option<crate::providers::api_client::TlsConfig>,
+    ) -> BoxFuture<'static, Result<Self::Provider>> {
+        Self::build(extensions, Some(working_dir), tls_config)
+    }
+}
+
+impl ClaudeCodeProvider {
+    fn build(
+        extensions: Vec<ExtensionConfig>,
+        working_dir: Option<PathBuf>,
+        _tls_config: Option<crate::providers::api_client::TlsConfig>,
+    ) -> BoxFuture<'static, Result<Self>> {
         Box::pin(async move {
             let config = crate::config::Config::global();
             let command: String = config.get_claude_code_command().unwrap_or_default().into();
@@ -674,6 +698,7 @@ impl ProviderDef for ClaudeCodeProvider {
                 cli_process: tokio::sync::OnceCell::new(),
                 pending_confirmations: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 initial_mode: tokio::sync::Mutex::new(None),
+                working_dir,
             })
         })
     }
@@ -1398,7 +1423,40 @@ mod tests {
             cli_process: tokio::sync::OnceCell::new(),
             pending_confirmations: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             initial_mode: tokio::sync::Mutex::new(None),
+            working_dir: None,
         }
+    }
+
+    #[test]
+    fn stream_json_command_runs_in_session_working_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = make_provider();
+        assert_eq!(
+            provider
+                .build_stream_json_command()
+                .as_std()
+                .get_current_dir(),
+            None
+        );
+
+        provider.working_dir = Some(dir.path().to_path_buf());
+        assert_eq!(
+            provider
+                .build_stream_json_command()
+                .as_std()
+                .get_current_dir(),
+            Some(dir.path())
+        );
+
+        // A folder that is gone falls back to goose serve's own directory instead of failing the spawn.
+        provider.working_dir = Some(dir.path().join("missing"));
+        assert_eq!(
+            provider
+                .build_stream_json_command()
+                .as_std()
+                .get_current_dir(),
+            None
+        );
     }
 
     fn make_test_process_with_system_prompt(
