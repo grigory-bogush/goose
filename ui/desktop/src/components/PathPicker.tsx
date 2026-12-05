@@ -46,6 +46,13 @@ const ICONS: Record<Icon, React.ReactNode> = {
 
 const isItem = (r: Row | undefined): r is ItemRow => !!r && !('sep' in r && r.sep !== undefined);
 
+// ↵ on a row; ⌘↵ takes a folder at once instead of going in.
+const activate = (r: Row | undefined, meta: boolean) => {
+  if (!isItem(r)) return;
+  if (meta) (r.cmdRun || (r.accept ? r.run : undefined))?.();
+  else r.run?.();
+};
+
 export const PathPicker: React.FC<PathPickerProps> = ({
   open,
   title,
@@ -59,25 +66,36 @@ export const PathPicker: React.FC<PathPickerProps> = ({
   const [rows, setRows] = useState<Row[]>([]);
   const [sel, setSel] = useState(-1);
   const [isPath, setIsPath] = useState(false);
+  // The query the rows were built for: until it matches what is typed, the rows are stale.
+  const [rowsFor, setRowsFor] = useState<string | null>(null);
   const [home, setHome] = useState('');
   const [clip, setClip] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const seq = useRef(0);
   const browsing = useRef(false);
+  // ↵ pressed before the rows for the typed text came in: run it once they do.
+  const pendingEnter = useRef<{ meta: boolean } | null>(null);
+  // The latest callbacks, so that a parent passing new closures on each render does not rebuild the rows (and
+  // reset the selection) every time.
+  const onPickRef = useRef(onPick);
+  const onCloseRef = useRef(onClose);
+  useLayoutEffect(() => {
+    onPickRef.current = onPick;
+    onCloseRef.current = onClose;
+  });
 
   const close = useCallback(() => {
     seq.current++;
-    onClose();
-  }, [onClose]);
+    pendingEnter.current = null;
+    onCloseRef.current();
+  }, []);
 
-  const pick = useCallback(
-    (dir: string) => {
-      seq.current++;
-      onPick(dir);
-    },
-    [onPick]
-  );
+  const pick = useCallback((dir: string) => {
+    seq.current++;
+    pendingEnter.current = null;
+    onPickRef.current(dir);
+  }, []);
 
   const setQuery = useCallback((text: string) => {
     setQueryState(text);
@@ -89,6 +107,12 @@ export const PathPicker: React.FC<PathPickerProps> = ({
     if (!open) return;
     setQueryState('');
     setClip(null);
+    // Never show (or run) the rows left from the last time it was open.
+    setRows([]);
+    setSel(-1);
+    setIsPath(false);
+    setRowsFor(null);
+    pendingEnter.current = null;
     let alive = true;
     void (async () => {
       const h = await window.electron.homeDir();
@@ -277,11 +301,22 @@ export const PathPicker: React.FC<PathPickerProps> = ({
 
     void build().then((r) => {
       if (my !== seq.current) return;
+      const first = r.rows.findIndex((x) => isItem(x) && !!x.run);
       setRows(r.rows);
       setIsPath(r.isPath);
-      setSel(r.rows.findIndex((x) => isItem(x) && !!x.run));
+      setSel(first);
+      setRowsFor(query);
     });
   }, [open, home, query, clip, recent, current, verb, pick, setQuery]);
+
+  // A ↵ that came before the rows for the typed text: run it once those rows are rendered (the keydown may have
+  // seen the old rows even after the new ones arrived, so this waits for the render, not for the build).
+  useEffect(() => {
+    const pending = pendingEnter.current;
+    if (!pending || rowsFor !== query) return;
+    pendingEnter.current = null;
+    activate(rows[sel], pending.meta);
+  }, [rows, rowsFor, query, sel]);
 
   useLayoutEffect(() => {
     listRef.current?.querySelector('[data-sel="true"]')?.scrollIntoView({ block: 'nearest' });
@@ -319,18 +354,19 @@ export const PathPicker: React.FC<PathPickerProps> = ({
   const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     const inp = e.currentTarget;
     const atEnd = inp.selectionStart === inp.value.length && inp.selectionEnd === inp.value.length;
+    const fresh = rowsFor === query;
     const cur = rows[sel];
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
       move(e.key === 'ArrowDown' ? 1 : -1);
     } else if (e.key === 'Enter') {
       e.preventDefault();
-      if (!isItem(cur)) return;
-      if (e.metaKey) (cur.cmdRun || (cur.accept ? cur.run : undefined))?.();
-      else cur.run?.();
+      // The rows on screen are for what was typed before (a paste, fast typing): wait for the current ones.
+      if (!fresh) pendingEnter.current = { meta: e.metaKey };
+      else activate(cur, e.metaKey);
     } else if (e.key === 'Tab' || (e.key === 'ArrowRight' && atEnd)) {
-      if (e.key === 'Tab' || (isItem(cur) && cur.complete)) e.preventDefault();
-      if (isItem(cur) && cur.complete) setQuery(cur.complete);
+      if (e.key === 'Tab' || (fresh && isItem(cur) && cur.complete)) e.preventDefault();
+      if (fresh && isItem(cur) && cur.complete) setQuery(cur.complete);
     } else if (
       e.key === 'Backspace' &&
       atEnd &&
