@@ -89,7 +89,7 @@ const renderRecorder = async () => {
   const hook = renderHook(() =>
     useAudioRecorder({
       onError: mocks.onError,
-      onTranscription: mocks.onTranscription,
+      onTranscript: mocks.onTranscription,
     })
   );
   await waitFor(() => expect(hook.result.current.isEnabled).toBe(true));
@@ -178,7 +178,9 @@ describe('useAudioRecorder lifecycle', () => {
     });
 
     expect(worklets).toHaveLength(1);
-    act(() => result.current.stopRecording());
+    act(() => {
+      void result.current.stopRecording();
+    });
     expect(secondStream.track.stop).toHaveBeenCalledOnce();
     expect(audioContexts[1].close).toHaveBeenCalledOnce();
     expect(worklets[0].disconnect).toHaveBeenCalledOnce();
@@ -195,7 +197,9 @@ describe('useAudioRecorder lifecycle', () => {
       start = result.current.startRecording();
     });
     await waitFor(() => expect(getUserMedia).toHaveBeenCalledOnce());
-    act(() => result.current.stopRecording());
+    act(() => {
+      void result.current.stopRecording();
+    });
 
     await act(async () => {
       pendingStream.resolve(stream);
@@ -235,7 +239,7 @@ describe('useAudioRecorder lifecycle', () => {
     expect(mocks.onError).not.toHaveBeenCalled();
   });
 
-  it('suppresses an in-flight transcription after stop', async () => {
+  it('delivers an in-flight transcription after stop', async () => {
     const stream = createStream();
     const transcription = deferred<string>();
     getUserMedia.mockResolvedValueOnce(stream);
@@ -245,15 +249,17 @@ describe('useAudioRecorder lifecycle', () => {
 
     emitSpeechChunk(worklets[0]);
     await waitFor(() => expect(mocks.transcribeDictation).toHaveBeenCalledOnce());
-    act(() => result.current.stopRecording());
+    act(() => {
+      void result.current.stopRecording();
+    });
 
     await act(async () => {
-      transcription.resolve('stale transcription');
+      transcription.resolve('pending phrase');
       await transcription.promise;
       await Promise.resolve();
     });
 
-    expect(mocks.onTranscription).not.toHaveBeenCalled();
+    expect(mocks.onTranscription).toHaveBeenCalledWith('pending phrase');
   });
 
   it('transcribes the buffered final phrase when recording is stopped', async () => {
@@ -265,7 +271,7 @@ describe('useAudioRecorder lifecycle', () => {
 
     act(() => {
       worklets[0].emit(new Float32Array(3200).fill(0.1));
-      result.current.stopRecording();
+      void result.current.stopRecording();
     });
 
     await waitFor(() => expect(mocks.onTranscription).toHaveBeenCalledWith('final phrase'));
@@ -286,7 +292,7 @@ describe('useAudioRecorder lifecycle', () => {
 
     act(() => {
       worklets[0].emit(new Float32Array(3200).fill(0.1));
-      result.current.stopRecording();
+      void result.current.stopRecording();
     });
     await waitFor(() => expect(mocks.transcribeDictation).toHaveBeenCalledOnce());
 
@@ -299,7 +305,9 @@ describe('useAudioRecorder lifecycle', () => {
 
     expect(mocks.onTranscription).not.toHaveBeenCalled();
     expect(result.current.isRecording).toBe(true);
-    act(() => result.current.stopRecording());
+    act(() => {
+      void result.current.stopRecording();
+    });
   });
 
   it('cancels final-phrase transcription when unmounted', async () => {
@@ -312,7 +320,7 @@ describe('useAudioRecorder lifecycle', () => {
 
     act(() => {
       worklets[0].emit(new Float32Array(3200).fill(0.1));
-      result.current.stopRecording();
+      void result.current.stopRecording();
     });
     await waitFor(() => expect(mocks.transcribeDictation).toHaveBeenCalledOnce());
     unmount();
@@ -324,6 +332,81 @@ describe('useAudioRecorder lifecycle', () => {
     });
 
     expect(mocks.onTranscription).not.toHaveBeenCalled();
+  });
+
+  it('ignores clicks that never reach a sustained speech onset', async () => {
+    getUserMedia.mockResolvedValueOnce(createStream());
+    const { result } = await renderRecorder();
+    await startRecorder(result.current.startRecording);
+
+    let now = 100;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    act(() => {
+      // 128-sample frames are 8ms each: a loud 16ms click followed by quiet.
+      for (let click = 0; click < 10; click++) {
+        worklets[0].emit(new Float32Array(128).fill(0.5));
+        worklets[0].emit(new Float32Array(128).fill(0.5));
+        for (let i = 0; i < 25; i++) {
+          now += 8;
+          worklets[0].emit(new Float32Array(128));
+        }
+      }
+      now += 2000;
+      worklets[0].emit(new Float32Array(128));
+    });
+
+    await act(async () => {
+      await expect(result.current.stopRecording()).resolves.toBe('');
+    });
+    expect(mocks.transcribeDictation).not.toHaveBeenCalled();
+  });
+
+  it('drops hallucinated phrases from noise', async () => {
+    getUserMedia.mockResolvedValueOnce(createStream());
+    mocks.transcribeDictation.mockResolvedValueOnce('Thank you.');
+    const { result } = await renderRecorder();
+    await startRecorder(result.current.startRecording);
+
+    emitSpeechChunk(worklets[0]);
+    await waitFor(() => expect(mocks.transcribeDictation).toHaveBeenCalledOnce());
+    await waitFor(() => expect(result.current.isTranscribing).toBe(false));
+
+    expect(mocks.onTranscription).not.toHaveBeenCalledWith(expect.stringMatching(/thank/i));
+  });
+
+  it('shows interim text while speaking and replaces it with the final text', async () => {
+    getUserMedia.mockResolvedValueOnce(createStream());
+    mocks.transcribeDictation
+      .mockResolvedValueOnce('hello wor')
+      .mockResolvedValueOnce('hello world.');
+    const { result } = await renderRecorder();
+    await startRecorder(result.current.startRecording);
+
+    let now = 100;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    act(() => {
+      worklets[0].emit(new Float32Array(16000).fill(0.1));
+      worklets[0].emit(new Float32Array(3200).fill(0.1));
+    });
+    await waitFor(() => expect(mocks.onTranscription).toHaveBeenCalledWith('hello wor'));
+
+    await act(async () => {
+      await expect(result.current.stopRecording()).resolves.toBe('hello world.');
+    });
+    expect(mocks.onTranscription).toHaveBeenLastCalledWith('hello world.');
+    expect(mocks.transcribeDictation).toHaveBeenCalledTimes(2);
+  });
+
+  it('joins consecutive utterances into one transcript', async () => {
+    getUserMedia.mockResolvedValueOnce(createStream());
+    mocks.transcribeDictation.mockResolvedValueOnce('first.').mockResolvedValueOnce('second.');
+    const { result } = await renderRecorder();
+    await startRecorder(result.current.startRecording);
+
+    emitSpeechChunk(worklets[0]);
+    await waitFor(() => expect(mocks.onTranscription).toHaveBeenCalledWith('first.'));
+    emitSpeechChunk(worklets[0]);
+    await waitFor(() => expect(mocks.onTranscription).toHaveBeenCalledWith('first. second.'));
   });
 
   it('records and transcribes a normal generation', async () => {
@@ -339,7 +422,9 @@ describe('useAudioRecorder lifecycle', () => {
     await waitFor(() => expect(mocks.onTranscription).toHaveBeenCalledWith('hello world'));
     await waitFor(() => expect(result.current.isTranscribing).toBe(false));
 
-    act(() => result.current.stopRecording());
+    act(() => {
+      void result.current.stopRecording();
+    });
     expect(result.current.isRecording).toBe(false);
     expect(stream.track.stop).toHaveBeenCalledOnce();
     expect(audioContexts[0].close).toHaveBeenCalledOnce();

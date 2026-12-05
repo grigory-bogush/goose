@@ -5,30 +5,127 @@ import type { DictationProvider } from '../types/dictation';
 import { errorMessage } from '../utils/conversionUtils';
 
 interface UseAudioRecorderOptions {
-  onTranscription: (text: string) => void;
+  // Receives the whole transcript of the current recording every time it changes.
+  // Earlier text may be revised: interim results are replaced by final ones.
+  onTranscript: (text: string) => void;
   onError: (message: string) => void;
 }
 
 const SAMPLE_RATE = 16000;
 const SILENCE_MS = 800;
-const MIN_SPEECH_MS = 200;
 // RMS threshold for speech detection. Audio samples are Float32 in [-1, 1] range.
 // 0.015 (~1.5% of full-scale) distinguishes normal speech from background noise
 // without clipping early speech onsets. Determined empirically for 16kHz mono input.
 const RMS_THRESHOLD = 0.015;
+// Speech starts only after this much continuous loud audio, so clicks and key
+// presses (a few ms each) never open an utterance. Whisper turns such near-silent
+// chunks into "Thank you." / "Bye." hallucinations.
+const ONSET_MS = 100;
+// Short quiet gaps allowed inside the onset run.
+const ONSET_GAP_MS = 30;
+// Utterances with less loud audio than this in total are dropped.
+const MIN_VOICED_MS = 200;
+// Audio kept from before the onset so the first syllable is not clipped.
+const PRE_ROLL_MS = 400;
+// While speaking, re-transcribe the utterance after this much new audio to show
+// the words live. Only one interim request per utterance is in flight at a time.
+const INTERIM_EVERY_MS = 1000;
+// Long monologues are cut into utterances of at most this length.
+const MAX_UTTERANCE_MS = 30000;
+
+// Whole-utterance outputs that Whisper-style models produce from noise or silence.
+const HALLUCINATIONS = new Set([
+  'thank you',
+  'thank you very much',
+  'thank you so much',
+  'thanks',
+  'thanks for watching',
+  'thank you for watching',
+  'thanks for watching and see you next time',
+  'please subscribe',
+  'bye',
+  'bye bye',
+  'goodbye',
+  'you',
+  'so',
+  'okay',
+  'продолжение следует',
+  'спасибо за просмотр',
+  'субтитры сделал dimatorzok',
+  'субтитры создавал dimatorzok',
+]);
+const HALLUCINATION_PREFIXES = ['редактор субтитров', 'субтитры сделал', 'субтитры создавал'];
+
+export function isLikelyHallucination(text: string): boolean {
+  const normalized = text
+    .toLowerCase()
+    .replace(/[\p{P}\p{S}]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!normalized) return true;
+  return (
+    HALLUCINATIONS.has(normalized) ||
+    HALLUCINATION_PREFIXES.some((prefix) => normalized.startsWith(prefix))
+  );
+}
+
+function cleanTranscript(text: string): string {
+  // Drop "(music)", "[BLANK_AUDIO]" style annotations.
+  const cleaned = text
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return isLikelyHallucination(cleaned) ? '' : cleaned;
+}
+
+const msToSamples = (ms: number) => (ms * SAMPLE_RATE) / 1000;
+
+interface Segment {
+  text: string;
+  final: boolean;
+}
+
+interface Utterance {
+  index: number;
+  chunks: Float32Array[];
+  samples: number;
+  voicedSamples: number;
+  samplesAtLastInterim: number;
+  interimInFlight: boolean;
+}
 
 interface RecorderGeneration {
   audioContext: AudioContext | null;
   cancelled: boolean;
-  completesAfterTranscription: boolean;
+  stopped: boolean;
   pendingTranscriptions: number;
+  segments: Segment[];
+  waiters: ((text: string) => void)[];
   stream: MediaStream | null;
   worklet: AudioWorkletNode | null;
 }
 
-function cleanupGeneration(generation: RecorderGeneration) {
-  generation.cancelled = true;
+function newGeneration(): RecorderGeneration {
+  return {
+    audioContext: null,
+    cancelled: false,
+    stopped: false,
+    pendingTranscriptions: 0,
+    segments: [],
+    waiters: [],
+    stream: null,
+    worklet: null,
+  };
+}
 
+function transcriptOf(generation: RecorderGeneration): string {
+  return generation.segments
+    .map((segment) => segment.text)
+    .filter(Boolean)
+    .join(' ');
+}
+
+function releaseAudio(generation: RecorderGeneration) {
   const worklet = generation.worklet;
   generation.worklet = null;
   if (worklet) {
@@ -45,6 +142,14 @@ function cleanupGeneration(generation: RecorderGeneration) {
   const stream = generation.stream;
   generation.stream = null;
   stream?.getTracks().forEach((track) => track.stop());
+}
+
+function cleanupGeneration(generation: RecorderGeneration) {
+  generation.cancelled = true;
+  releaseAudio(generation);
+  const waiters = generation.waiters;
+  generation.waiters = [];
+  waiters.forEach((resolve) => resolve(''));
 }
 
 // Resolve worklet URL at runtime from window.location so it works under both
@@ -105,7 +210,7 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
-export const useAudioRecorder = ({ onTranscription, onError }: UseAudioRecorderOptions) => {
+export const useAudioRecorder = ({ onTranscript, onError }: UseAudioRecorderOptions) => {
   const [isRecording, setIsRecording] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [isEnabled, setIsEnabled] = useState(false);
@@ -117,16 +222,17 @@ export const useAudioRecorder = ({ onTranscription, onError }: UseAudioRecorderO
   const mountedRef = useRef(true);
 
   // VAD state (all refs to avoid re-render/stale closure issues)
-  const samplesRef = useRef<Float32Array[]>([]);
-  const isSpeakingRef = useRef(false);
+  const utteranceRef = useRef<Utterance | null>(null);
+  const preRollRef = useRef<Float32Array[]>([]);
+  const onsetSamplesRef = useRef(0);
+  const onsetGapSamplesRef = useRef(0);
   const silenceStartRef = useRef(0);
-  const speechStartRef = useRef(0);
   const providerRef = useRef(provider);
   providerRef.current = provider;
 
   // Keep callback refs fresh
-  const onTranscriptionRef = useRef(onTranscription);
-  onTranscriptionRef.current = onTranscription;
+  const onTranscriptRef = useRef(onTranscript);
+  onTranscriptRef.current = onTranscript;
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
 
@@ -153,22 +259,55 @@ export const useAudioRecorder = ({ onTranscription, onError }: UseAudioRecorderO
   }, [read, config]);
 
   const resetSpeech = useCallback(() => {
-    samplesRef.current = [];
-    isSpeakingRef.current = false;
+    utteranceRef.current = null;
+    preRollRef.current = [];
+    onsetSamplesRef.current = 0;
+    onsetGapSamplesRef.current = 0;
     silenceStartRef.current = 0;
-    speechStartRef.current = 0;
   }, []);
 
-  const isActiveGeneration = useCallback(
+  const isLive = useCallback(
     (generation: RecorderGeneration) =>
       mountedRef.current && activeGenerationRef.current === generation && !generation.cancelled,
     []
   );
 
-  const transcribeChunk = useCallback(
-    async (samples: Float32Array, generation: RecorderGeneration) => {
+  const settle = useCallback(
+    (generation: RecorderGeneration) => {
+      if (generation.pendingTranscriptions > 0 || !isLive(generation)) return;
+      setIsTranscribing(false);
+      if (generation.stopped) {
+        activeGenerationRef.current = null;
+        generation.cancelled = true;
+        const waiters = generation.waiters;
+        generation.waiters = [];
+        const text = transcriptOf(generation);
+        waiters.forEach((resolve) => resolve(text));
+      }
+    },
+    [isLive]
+  );
+
+  const updateSegment = useCallback(
+    (generation: RecorderGeneration, index: number, text: string, final: boolean) => {
+      const segment = generation.segments[index];
+      if (!segment || (segment.final && !final)) return;
+      segment.text = text;
+      segment.final = final;
+      onTranscriptRef.current(transcriptOf(generation));
+    },
+    []
+  );
+
+  const transcribe = useCallback(
+    async (
+      generation: RecorderGeneration,
+      index: number,
+      samples: Float32Array,
+      final: boolean
+    ) => {
       const prov = providerRef.current;
-      if (!prov || !isActiveGeneration(generation)) return;
+      if (!prov || !isLive(generation)) return;
 
       generation.pendingTranscriptions++;
       setIsTranscribing(true);
@@ -176,76 +315,123 @@ export const useAudioRecorder = ({ onTranscription, onError }: UseAudioRecorderO
       try {
         const wav = new Blob([encodeWav(samples, SAMPLE_RATE)], { type: 'audio/wav' });
         const base64 = await blobToBase64(wav);
-        if (!isActiveGeneration(generation)) return;
+        if (!isLive(generation)) return;
 
         const text = await transcribeDictation(base64, 'audio/wav', prov);
-        if (text && isActiveGeneration(generation)) {
-          onTranscriptionRef.current(text);
+        if (isLive(generation)) {
+          updateSegment(generation, index, cleanTranscript(text ?? ''), final);
         }
       } catch (error) {
-        if (isActiveGeneration(generation)) {
+        if (isLive(generation) && final) {
+          updateSegment(generation, index, '', true);
           onErrorRef.current(errorMessage(error));
         }
       } finally {
         generation.pendingTranscriptions--;
-        if (generation.pendingTranscriptions === 0 && isActiveGeneration(generation)) {
-          setIsTranscribing(false);
-          if (generation.completesAfterTranscription) {
-            activeGenerationRef.current = null;
-            generation.cancelled = true;
-          }
-        }
+        settle(generation);
       }
     },
-    [isActiveGeneration]
+    [isLive, settle, updateSegment]
   );
 
-  const flush = useCallback(
+  const finishUtterance = useCallback(
     (generation: RecorderGeneration) => {
-      if (!isActiveGeneration(generation)) return;
+      const utterance = utteranceRef.current;
+      utteranceRef.current = null;
+      silenceStartRef.current = 0;
+      if (!utterance || !isLive(generation)) return;
 
-      const chunks = samplesRef.current;
-      if (chunks.length === 0) return;
-
-      samplesRef.current = [];
-      void transcribeChunk(mergeSamples(chunks), generation);
+      if (utterance.voicedSamples < msToSamples(MIN_VOICED_MS)) {
+        updateSegment(generation, utterance.index, '', true);
+        return;
+      }
+      void transcribe(generation, utterance.index, mergeSamples(utterance.chunks), true);
     },
-    [isActiveGeneration, transcribeChunk]
+    [isLive, transcribe, updateSegment]
   );
 
   const handleSamples = useCallback(
     (samples: Float32Array, generation: RecorderGeneration) => {
-      if (!isActiveGeneration(generation)) return;
+      if (!isLive(generation) || generation.stopped) return;
 
       const now = Date.now();
+      const chunk = new Float32Array(samples);
+      const loud = rms(samples) > RMS_THRESHOLD;
+      let utterance = utteranceRef.current;
 
-      if (rms(samples) > RMS_THRESHOLD) {
-        if (!isSpeakingRef.current) {
-          isSpeakingRef.current = true;
-          speechStartRef.current = now;
+      if (!utterance) {
+        preRollRef.current.push(chunk);
+        let preRollSamples = preRollRef.current.reduce((n, c) => n + c.length, 0);
+        while (preRollSamples > msToSamples(PRE_ROLL_MS) && preRollRef.current.length > 1) {
+          preRollSamples -= preRollRef.current.shift()!.length;
         }
-        silenceStartRef.current = 0;
-        samplesRef.current.push(new Float32Array(samples));
-      } else if (isSpeakingRef.current) {
-        samplesRef.current.push(new Float32Array(samples));
 
-        if (silenceStartRef.current === 0) {
-          silenceStartRef.current = now;
-        } else if (now - silenceStartRef.current > SILENCE_MS) {
-          if (now - speechStartRef.current > MIN_SPEECH_MS) {
-            flush(generation);
-          } else {
-            samplesRef.current = [];
+        if (loud) {
+          onsetSamplesRef.current += chunk.length;
+          onsetGapSamplesRef.current = 0;
+        } else if (onsetSamplesRef.current > 0) {
+          onsetGapSamplesRef.current += chunk.length;
+          if (onsetGapSamplesRef.current > msToSamples(ONSET_GAP_MS)) {
+            onsetSamplesRef.current = 0;
+            onsetGapSamplesRef.current = 0;
           }
-          isSpeakingRef.current = false;
-          silenceStartRef.current = 0;
         }
+        if (onsetSamplesRef.current < msToSamples(ONSET_MS)) return;
+
+        utterance = {
+          index: generation.segments.length,
+          chunks: preRollRef.current,
+          samples: preRollSamples,
+          voicedSamples: onsetSamplesRef.current,
+          samplesAtLastInterim: 0,
+          interimInFlight: false,
+        };
+        generation.segments.push({ text: '', final: false });
+        utteranceRef.current = utterance;
+        preRollRef.current = [];
+        onsetSamplesRef.current = 0;
+        onsetGapSamplesRef.current = 0;
+        silenceStartRef.current = 0;
+        // The onset chunk is already in the pre-roll.
+      } else {
+        utterance.chunks.push(chunk);
+        utterance.samples += chunk.length;
+        if (loud) utterance.voicedSamples += chunk.length;
+      }
+
+      if (loud) {
+        silenceStartRef.current = 0;
+      } else if (silenceStartRef.current === 0) {
+        silenceStartRef.current = now;
+      } else if (now - silenceStartRef.current > SILENCE_MS) {
+        finishUtterance(generation);
+        return;
+      }
+
+      if (utterance.samples >= msToSamples(MAX_UTTERANCE_MS)) {
+        finishUtterance(generation);
+        return;
+      }
+
+      if (
+        !utterance.interimInFlight &&
+        utterance.samples - utterance.samplesAtLastInterim >= msToSamples(INTERIM_EVERY_MS) &&
+        utterance.voicedSamples >= msToSamples(MIN_VOICED_MS)
+      ) {
+        const current = utterance;
+        current.samplesAtLastInterim = current.samples;
+        current.interimInFlight = true;
+        void transcribe(generation, current.index, mergeSamples(current.chunks), false).finally(
+          () => {
+            current.interimInFlight = false;
+          }
+        );
       }
     },
-    [flush, isActiveGeneration]
+    [finishUtterance, isLive, transcribe]
   );
 
-  const cancelActiveGeneration = useCallback(() => {
+  const cancelRecording = useCallback(() => {
     const generation = activeGenerationRef.current;
     activeGenerationRef.current = null;
     if (generation) cleanupGeneration(generation);
@@ -257,23 +443,28 @@ export const useAudioRecorder = ({ onTranscription, onError }: UseAudioRecorderO
     }
   }, [resetSpeech]);
 
-  const stopRecording = useCallback(() => {
-    const finalChunks = isSpeakingRef.current ? samplesRef.current : [];
-    cancelActiveGeneration();
-
-    if (mountedRef.current && finalChunks.length > 0) {
-      const finalGeneration: RecorderGeneration = {
-        audioContext: null,
-        cancelled: false,
-        completesAfterTranscription: true,
-        pendingTranscriptions: 0,
-        stream: null,
-        worklet: null,
-      };
-      activeGenerationRef.current = finalGeneration;
-      void transcribeChunk(mergeSamples(finalChunks), finalGeneration);
+  // Stops listening and resolves with the final transcript once every pending
+  // transcription has landed ('' if the recording is cancelled meanwhile).
+  const stopRecording = useCallback((): Promise<string> => {
+    const generation = activeGenerationRef.current;
+    if (!generation || generation.cancelled) {
+      cancelRecording();
+      return Promise.resolve('');
     }
-  }, [cancelActiveGeneration, transcribeChunk]);
+    if (generation.stopped) {
+      return new Promise((resolve) => generation.waiters.push(resolve));
+    }
+
+    generation.stopped = true;
+    releaseAudio(generation);
+    finishUtterance(generation);
+    resetSpeech();
+    if (mountedRef.current) setIsRecording(false);
+
+    const done = new Promise<string>((resolve) => generation.waiters.push(resolve));
+    settle(generation);
+    return done;
+  }, [cancelRecording, finishUtterance, resetSpeech, settle]);
 
   const startRecording = useCallback(async () => {
     if (!isEnabled) {
@@ -281,20 +472,13 @@ export const useAudioRecorder = ({ onTranscription, onError }: UseAudioRecorderO
       return;
     }
 
-    cancelActiveGeneration();
-    const generation: RecorderGeneration = {
-      audioContext: null,
-      cancelled: false,
-      completesAfterTranscription: false,
-      pendingTranscriptions: 0,
-      stream: null,
-      worklet: null,
-    };
+    cancelRecording();
+    const generation = newGeneration();
     activeGenerationRef.current = generation;
 
     try {
       const preferredMic = await read('voice_dictation_preferred_mic', false);
-      if (!isActiveGeneration(generation)) return;
+      if (!isLive(generation) || generation.stopped) return;
 
       const audioConstraints: MediaTrackConstraints = {
         echoCancellation: true,
@@ -309,7 +493,7 @@ export const useAudioRecorder = ({ onTranscription, onError }: UseAudioRecorderO
       try {
         stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
       } catch (e) {
-        if (!isActiveGeneration(generation)) return;
+        if (!isLive(generation) || generation.stopped) return;
         if (
           preferredMic &&
           e instanceof DOMException &&
@@ -322,8 +506,8 @@ export const useAudioRecorder = ({ onTranscription, onError }: UseAudioRecorderO
         }
       }
       generation.stream = stream;
-      if (!isActiveGeneration(generation)) {
-        cleanupGeneration(generation);
+      if (!isLive(generation) || generation.stopped) {
+        releaseAudio(generation);
         return;
       }
 
@@ -331,8 +515,8 @@ export const useAudioRecorder = ({ onTranscription, onError }: UseAudioRecorderO
       generation.audioContext = ctx;
 
       await ctx.audioWorklet.addModule(WORKLET_URL);
-      if (!isActiveGeneration(generation)) {
-        cleanupGeneration(generation);
+      if (!isLive(generation) || generation.stopped) {
+        releaseAudio(generation);
         return;
       }
 
@@ -349,11 +533,11 @@ export const useAudioRecorder = ({ onTranscription, onError }: UseAudioRecorderO
       worklet.connect(silence);
       silence.connect(ctx.destination);
 
-      if (isActiveGeneration(generation)) {
+      if (isLive(generation)) {
         setIsRecording(true);
       }
     } catch (error) {
-      const isCurrent = isActiveGeneration(generation);
+      const isCurrent = isLive(generation) && !generation.stopped;
       if (activeGenerationRef.current === generation) {
         activeGenerationRef.current = null;
       }
@@ -365,15 +549,15 @@ export const useAudioRecorder = ({ onTranscription, onError }: UseAudioRecorderO
         onErrorRef.current(errorMessage(error));
       }
     }
-  }, [cancelActiveGeneration, handleSamples, isActiveGeneration, isEnabled, read, resetSpeech]);
+  }, [cancelRecording, handleSamples, isEnabled, isLive, read, resetSpeech]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      cancelActiveGeneration();
+      cancelRecording();
     };
-  }, [cancelActiveGeneration]);
+  }, [cancelRecording]);
 
   return {
     isEnabled,
@@ -382,5 +566,6 @@ export const useAudioRecorder = ({ onTranscription, onError }: UseAudioRecorderO
     isTranscribing,
     startRecording,
     stopRecording,
+    cancelRecording,
   };
 };

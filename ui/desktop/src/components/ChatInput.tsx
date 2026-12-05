@@ -492,6 +492,8 @@ export default function ChatInput({
   }>(null);
 
   // Audio recorder hook for voice dictation
+  const dictationBaseRef = useRef('');
+  const [submitAfterDictation, setSubmitAfterDictation] = useState(false);
   const {
     isEnabled,
     dictationProvider,
@@ -500,36 +502,11 @@ export default function ChatInput({
     startRecording,
     stopRecording,
   } = useAudioRecorder({
-    onTranscription: (text) => {
-      trackVoiceDictation('transcribed');
-
-      let filteredText = text.replace(/\([^)]*\)/g, '').trim();
-
-      if (!filteredText) {
-        return;
-      }
-
-      const shouldAutoSubmit = /\bsubmit[.,!?;'"\s]*$/i.test(filteredText);
-
-      const cleanedText = shouldAutoSubmit
-        ? filteredText.replace(/\bsubmit[.,!?;'"\s]*$/i, '').trim()
-        : filteredText;
-
-      const newValue =
-        displayValue.trim() && cleanedText
-          ? `${displayValue.trim()} ${cleanedText}`
-          : displayValue.trim() || cleanedText;
-
-      applyInputValue(newValue);
-
-      if (shouldAutoSubmit && newValue.trim()) {
-        trackVoiceDictation('auto_submit');
-        setTimeout(() => {
-          performSubmit(newValue);
-        }, 100);
-      } else {
-        textAreaRef.current?.focus();
-      }
+    // The transcript covers the whole recording and may revise earlier words,
+    // so it always replaces what dictation added after the pre-recording text.
+    onTranscript: (text) => {
+      const base = dictationBaseRef.current;
+      applyInputValue(base && text ? `${base} ${text}` : base || text);
     },
     onError: (message) => {
       const errorType = 'DictationError';
@@ -1208,6 +1185,11 @@ export default function ChatInput({
 
       evt.preventDefault();
 
+      if (isRecording || isTranscribing) {
+        finishDictationAndSubmit();
+        return;
+      }
+
       // Handle interruption and queue logic
       if (handleInterruptionAndQueue()) {
         return;
@@ -1219,8 +1201,33 @@ export default function ChatInput({
     }
   };
 
+  // Sending while dictating stops the microphone, waits for the last phrases to
+  // be transcribed, and then sends the result.
+  const finishDictationAndSubmit = () => {
+    setSubmitAfterDictation(true);
+    if (isRecording) {
+      trackVoiceDictation('stop');
+      void stopRecording();
+    }
+  };
+
+  useEffect(() => {
+    if (!submitAfterDictation || isRecording || isTranscribing) return;
+    setSubmitAfterDictation(false);
+    submitCurrentInput();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- submit once dictation settles
+  }, [submitAfterDictation, isRecording, isTranscribing]);
+
   const onFormSubmit = (e: React.FormEvent | React.MouseEvent) => {
     e.preventDefault();
+    if (isRecording || isTranscribing) {
+      finishDictationAndSubmit();
+      return;
+    }
+    submitCurrentInput();
+  };
+
+  const submitCurrentInput = () => {
     if (queueProcessingBlocked) {
       return;
     }
@@ -1340,11 +1347,10 @@ export default function ChatInput({
   const isAnyImageLoading = pastedImages.some((img) => img.isLoading);
   const isAnyDroppedFileLoading = allDroppedFiles.some((file) => file.isLoading);
   const isSubmitButtonDisabled =
-    !hasSubmittableContent ||
+    (!hasSubmittableContent && !isRecording && !isTranscribing) ||
     isAnyImageLoading ||
     isAnyDroppedFileLoading ||
-    isRecording ||
-    isTranscribing ||
+    submitAfterDictation ||
     queueProcessingBlocked ||
     chatState === ChatState.RestartingAgent;
 
@@ -1352,8 +1358,7 @@ export default function ChatInput({
     if (queueProcessingBlocked) return intl.formatMessage(i18n.waitingForCancellation);
     if (isAnyImageLoading) return intl.formatMessage(i18n.waitingForImages);
     if (isAnyDroppedFileLoading) return intl.formatMessage(i18n.processingDroppedFiles);
-    if (isRecording) return intl.formatMessage(i18n.recording);
-    if (isTranscribing) return intl.formatMessage(i18n.transcribing);
+    if (submitAfterDictation) return intl.formatMessage(i18n.transcribing);
     if (chatState === ChatState.RestartingAgent) return intl.formatMessage(i18n.restartingSession);
     if (!hasSubmittableContent) return intl.formatMessage(i18n.typeMessage);
     return intl.formatMessage(i18n.send);
@@ -1532,7 +1537,7 @@ export default function ChatInput({
             onBlur={() => setIsFocused(false)}
             ref={textAreaRef}
             rows={1}
-            readOnly={isRecording || liveVoiceBlocksSubmission}
+            readOnly={isRecording || isTranscribing || liveVoiceBlocksSubmission}
             style={{
               minHeight: `${minTextareaHeight}px`,
               maxHeight: `${maxHeight}px`,
@@ -1551,8 +1556,8 @@ export default function ChatInput({
                     Listening
                   </span>
                 )}
-                {isRecording && isTranscribing && <span className="text-text-secondary">•</span>}
-                {isTranscribing && (
+                {/* While listening, live transcription runs constantly; only show it after stop. */}
+                {!isRecording && isTranscribing && (
                   <span className="flex items-center gap-1 text-blue-500">
                     <span className="inline-block w-2 h-2 bg-blue-500 rounded-full animate-pulse" />
                     Transcribing
@@ -1810,23 +1815,24 @@ export default function ChatInput({
                   if (!isEnabled) return;
                   if (isRecording) {
                     trackVoiceDictation('stop');
-                    stopRecording();
+                    void stopRecording();
                   } else {
                     trackVoiceDictation('start');
+                    dictationBaseRef.current = displayValue.trim();
                     startRecording();
                   }
                 }}
                 // Keep the button hoverable when only !isEnabled so the
                 // "Dictation not configured" tooltip stays reachable.
-                // We still natively disable while transcribing.
-                disabled={isTranscribing}
+                // We still natively disable while the last phrases are transcribed.
+                disabled={isTranscribing && !isRecording}
                 aria-disabled={!isEnabled}
                 className={cn(
                   'transition-colors',
                   isRecording
                     ? 'text-red-500 hover:text-red-600'
                     : 'text-text-primary/70 hover:text-text-primary',
-                  isTranscribing && 'animate-pulse',
+                  isTranscribing && !isRecording && 'animate-pulse',
                   !isEnabled && 'opacity-50 cursor-not-allowed'
                 )}
               >
@@ -1837,7 +1843,7 @@ export default function ChatInput({
               {!isEnabled ? (
                 <p>Dictation not configured (Settings)</p>
               ) : (
-                <p>Voice dictation{isRecording ? '' : ' • Say "submit" to send'}</p>
+                <p>Voice dictation{isRecording ? ' • Send stops it' : ''}</p>
               )}
             </TooltipContent>
           </Tooltip>
