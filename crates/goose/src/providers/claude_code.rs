@@ -169,6 +169,57 @@ impl std::fmt::Debug for CliProcess {
     }
 }
 
+/// How a new CLI process attaches to the conversation of its goose session. The CLI keeps the conversation
+/// itself (goose sends only the last user message), so every new process (a working-directory change, an app
+/// restart) must pick up the same CLI session or the model forgets the chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliSession {
+    /// `--session-id`: start the CLI session with this id.
+    New(uuid::Uuid),
+    /// `--resume`: continue it. The CLI finds a session by id whatever its working directory.
+    Resume(uuid::Uuid),
+}
+
+impl CliSession {
+    /// The first try for a goose session: resume when goose already has replies in it, else start fresh.
+    fn for_goose_session(goose_session_id: &str, has_history: bool) -> Option<Self> {
+        let id = cli_session_uuid(goose_session_id)?;
+        Some(if has_history {
+            Self::Resume(id)
+        } else {
+            Self::New(id)
+        })
+    }
+
+    /// The other flag, for when the CLI refuses the first one: `--resume` with no such session yet (a chat from
+    /// before this change, or begun with another provider), `--session-id` when the id is taken in this directory.
+    fn flipped(self) -> Self {
+        match self {
+            Self::New(id) => Self::Resume(id),
+            Self::Resume(id) => Self::New(id),
+        }
+    }
+
+    fn apply(self, cmd: &mut Command) {
+        match self {
+            Self::New(id) => cmd.arg("--session-id").arg(id.to_string()),
+            Self::Resume(id) => cmd.arg("--resume").arg(id.to_string()),
+        };
+    }
+}
+
+/// A stable CLI session id for a goose session: the same goose session always maps to the same id.
+fn cli_session_uuid(goose_session_id: &str) -> Option<uuid::Uuid> {
+    use sha2::{Digest, Sha256};
+    if goose_session_id.is_empty() {
+        return None;
+    }
+    let digest = Sha256::digest(format!("goose-claude-code-session:{goose_session_id}").as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    Some(uuid::Builder::from_random_bytes(bytes).into_uuid())
+}
+
 impl CliProcess {
     fn next_request_id(&mut self) -> String {
         let id = self.next_request_id;
@@ -391,8 +442,12 @@ impl ClaudeCodeProvider {
         &self,
         model: &ModelConfig,
         filtered_system: &str,
+        session: Option<CliSession>,
     ) -> Result<CliProcess, ProviderError> {
         let mut cmd = self.build_stream_json_command();
+        if let Some(session) = session {
+            session.apply(&mut cmd);
+        }
 
         if let Some(f) = &self.mcp_config_file {
             cmd.arg("--mcp-config").arg(f.path());
@@ -444,7 +499,9 @@ impl ClaudeCodeProvider {
             _system_prompt_file: system_prompt_file,
         };
 
-        if control_protocol_enabled {
+        // With a session flag, initialize also tells whether the CLI took it: it exits at once on a `--resume` it
+        // cannot find or a `--session-id` already in use, and the request then fails.
+        if control_protocol_enabled || session.is_some() {
             process
                 .send_control_request(ControlRequestBody::Initialize)
                 .await?;
@@ -457,13 +514,43 @@ impl ClaudeCodeProvider {
         &self,
         model_config: &ModelConfig,
         filtered_system: &str,
+        session: Option<CliSession>,
     ) -> Result<&Arc<tokio::sync::Mutex<CliProcess>>, ProviderError> {
         self.cli_process
             .get_or_try_init(|| async {
                 Ok(Arc::new(tokio::sync::Mutex::new(
-                    self.spawn_process(model_config, filtered_system).await?,
+                    self.spawn_attached(model_config, filtered_system, session)
+                        .await?,
                 )))
             })
+            .await
+    }
+
+    /// Spawns the CLI attached to the goose session's CLI session: the guessed flag, then the other one, then (as
+    /// before this existed) no session at all, so a CLI that refuses both still works, only without the history.
+    async fn spawn_attached(
+        &self,
+        model_config: &ModelConfig,
+        filtered_system: &str,
+        session: Option<CliSession>,
+    ) -> Result<CliProcess, ProviderError> {
+        let Some(first) = session else {
+            return self
+                .spawn_process(model_config, filtered_system, None)
+                .await;
+        };
+        for attempt in [first, first.flipped()] {
+            match self
+                .spawn_process(model_config, filtered_system, Some(attempt))
+                .await
+            {
+                Ok(process) => return Ok(process),
+                Err(e) => {
+                    tracing::warn!(?attempt, error = %e, "Claude CLI did not take the session flag")
+                }
+            }
+        }
+        self.spawn_process(model_config, filtered_system, None)
             .await
     }
 }
@@ -784,8 +871,10 @@ impl Provider for ClaudeCodeProvider {
     ) -> Result<MessageStream, ProviderError> {
         let session_id = crate::session_context::current_session_id().unwrap_or_default();
         let filtered_system = filter_extensions_from_system_prompt(system);
+        let has_history = messages.iter().any(|m| m.role == Role::Assistant);
+        let cli_session = CliSession::for_goose_session(&session_id, has_history);
         let process_arc = Arc::clone(
-            self.get_or_init_process(model_config, &filtered_system)
+            self.get_or_init_process(model_config, &filtered_system, cli_session)
                 .await?,
         );
 
@@ -1425,6 +1514,83 @@ mod tests {
             initial_mode: tokio::sync::Mutex::new(None),
             working_dir: None,
         }
+    }
+
+    #[test]
+    fn cli_session_id_is_stable_per_goose_session() {
+        let a = cli_session_uuid("20261205_1").unwrap();
+        assert_eq!(a, cli_session_uuid("20261205_1").unwrap());
+        assert_ne!(a, cli_session_uuid("20261205_2").unwrap());
+        assert_eq!(a.get_version_num(), 4);
+        assert_eq!(cli_session_uuid(""), None);
+    }
+
+    #[test]
+    fn cli_session_resumes_only_with_history_and_flips() {
+        let id = cli_session_uuid("s").unwrap();
+        assert_eq!(
+            CliSession::for_goose_session("s", false),
+            Some(CliSession::New(id))
+        );
+        assert_eq!(
+            CliSession::for_goose_session("s", true),
+            Some(CliSession::Resume(id))
+        );
+        assert_eq!(CliSession::for_goose_session("", true), None);
+        assert_eq!(CliSession::New(id).flipped(), CliSession::Resume(id));
+        assert_eq!(CliSession::Resume(id).flipped(), CliSession::New(id));
+
+        let mut cmd = Command::new("claude");
+        CliSession::Resume(id).apply(&mut cmd);
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["--resume", &id.to_string()]);
+    }
+
+    /// A fake CLI that, like the real one, exits at once on `--resume` of a session it does not have, and answers
+    /// control requests otherwise. It logs its arguments so the test sees which flag won.
+    #[tokio::test]
+    async fn spawn_falls_back_to_a_new_cli_session_when_resume_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("args.log");
+        let cli = dir.path().join("fake-claude");
+        std::fs::write(
+            &cli,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\ncase \" $* \" in *\" --resume \"*) echo 'No conversation found' >&2; exit 1;; esac\n\
+                 while IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -n 's/.*\"request_id\":\"\\([^\"]*\\)\".*/\\1/p')\n  \
+                 printf '{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"%s\"}}}}\\n' \"$id\"\ndone\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut provider = make_provider();
+        provider.command = cli;
+        let id = cli_session_uuid("goose-session").unwrap();
+        let model = ModelConfig::new("default");
+        let process = provider
+            .spawn_attached(&model, "system", Some(CliSession::Resume(id)))
+            .await
+            .expect("falls back to --session-id");
+        drop(process);
+
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let calls: Vec<_> = calls.lines().collect();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls[0].contains(&format!("--resume {id}")), "{calls:?}");
+        assert!(
+            calls[1].contains(&format!("--session-id {id}")),
+            "{calls:?}"
+        );
     }
 
     #[test]
