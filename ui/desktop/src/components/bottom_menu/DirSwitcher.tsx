@@ -12,6 +12,7 @@ import {
 } from '../ui/dropdown-menu';
 import { toast } from 'react-toastify';
 import { defineMessages, useIntl } from '../../i18n';
+import { PathPicker } from '../PathPicker';
 
 const i18n = defineMessages({
   failedToUpdateWorkingDir: {
@@ -92,11 +93,13 @@ export const DirSwitcher: React.FC<DirSwitcherProps> = ({
 }) => {
   const intl = useIntl();
   const [isTooltipOpen, setIsTooltipOpen] = useState(false);
-  const [isDirectoryChooserOpen, setIsDirectoryChooserOpen] = useState(false);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const [recentDirs, setRecentDirs] = useState<string[]>([]);
   const [worktreeDirs, setWorktreeDirs] = useState<string[]>([]);
   const [customDirInput, setCustomDirInput] = useState('');
+  const [isPickerOpen, setIsPickerOpen] = useState(false);
+  const [pickerRecentDirs, setPickerRecentDirs] = useState<string[]>([]);
+  const pickerOpeningRef = useRef(false);
   const refreshVersionRef = useRef(0);
 
   const refreshMenuData = useCallback(async () => {
@@ -142,22 +145,21 @@ export const DirSwitcher: React.FC<DirSwitcherProps> = ({
     setRecentDirs((previous) => [newDir, ...previous.filter((dir) => dir !== newDir)].slice(0, 10));
   };
 
-  const handleDirectoryChange = async () => {
-    if (isDirectoryChooserOpen) return;
-    setIsDirectoryChooserOpen(true);
+  // The path picker (ported from MD Viewer) instead of the Finder dialog; Browse… inside it still opens the dialog.
+  const openPathPicker = () => {
+    pickerOpeningRef.current = true;
+    setIsMenuOpen(false);
+    void window.electron
+      .listRecentDirs()
+      .catch(() => [])
+      .then((dirs) => setPickerRecentDirs(dirs));
+    // Let the menu close and hand back focus before the picker takes it.
+    setTimeout(() => setIsPickerOpen(true), 0);
+  };
 
-    let result;
-    try {
-      result = await window.electron.directoryChooser();
-    } finally {
-      setIsDirectoryChooserOpen(false);
-    }
-
-    if (result.canceled || result.filePaths.length === 0) {
-      return;
-    }
-
-    const newDir = result.filePaths[0];
+  const handlePathPicked = async (newDir: string) => {
+    setIsPickerOpen(false);
+    if (newDir === workingDir) return;
     await applyDirectoryChange(newDir);
   };
 
@@ -172,7 +174,7 @@ export const DirSwitcher: React.FC<DirSwitcherProps> = ({
   };
 
   const handleDirectoryClick = async (event: React.MouseEvent) => {
-    if (isDirectoryChooserOpen) {
+    if (isPickerOpen) {
       event.preventDefault();
       event.stopPropagation();
       return;
@@ -200,18 +202,18 @@ export const DirSwitcher: React.FC<DirSwitcherProps> = ({
   return (
     <TooltipProvider>
       <Tooltip
-        open={isTooltipOpen && !isDirectoryChooserOpen && !isMenuOpen}
+        open={isTooltipOpen && !isPickerOpen && !isMenuOpen}
         onOpenChange={(open) => {
-          if (!isDirectoryChooserOpen && !isMenuOpen) setIsTooltipOpen(open);
+          if (!isPickerOpen && !isMenuOpen) setIsTooltipOpen(open);
         }}
       >
         <DropdownMenu open={isMenuOpen} onOpenChange={setIsMenuOpen}>
           <TooltipTrigger asChild>
             <DropdownMenuTrigger asChild>
               <button
-                className={`z-[100] ${isDirectoryChooserOpen ? 'opacity-50' : 'hover:cursor-pointer hover:text-text-primary'} text-text-primary/70 text-xs flex items-center transition-colors pl-1 [&>svg]:size-4 ${className}`}
+                className={`z-[100] ${isPickerOpen ? 'opacity-50' : 'hover:cursor-pointer hover:text-text-primary'} text-text-primary/70 text-xs flex items-center transition-colors pl-1 [&>svg]:size-4 ${className}`}
                 onClick={handleDirectoryClick}
-                disabled={isDirectoryChooserOpen}
+                disabled={isPickerOpen}
               >
                 <FolderDot className="mr-1" size={16} />
                 <div className="max-w-[200px] truncate">
@@ -220,7 +222,16 @@ export const DirSwitcher: React.FC<DirSwitcherProps> = ({
               </button>
             </DropdownMenuTrigger>
           </TooltipTrigger>
-          <DropdownMenuContent className="w-[28rem]" side="top" align="start">
+          <DropdownMenuContent
+            className="w-[28rem]"
+            side="top"
+            align="start"
+            // Opening the path picker: keep the menu from handing focus back to its trigger, so the picker's field keeps it.
+            onCloseAutoFocus={(e) => {
+              if (pickerOpeningRef.current) e.preventDefault();
+              pickerOpeningRef.current = false;
+            }}
+          >
             <DropdownMenuLabel>{intl.formatMessage(i18n.currentDirectory)}</DropdownMenuLabel>
             <DropdownMenuItem
               onSelect={() => void window.electron.openDirectoryInExplorer(workingDir)}
@@ -291,7 +302,7 @@ export const DirSwitcher: React.FC<DirSwitcherProps> = ({
             )}
 
             <DropdownMenuSeparator />
-            <DropdownMenuItem onSelect={() => void handleDirectoryChange()}>
+            <DropdownMenuItem onSelect={openPathPicker}>
               <Plus className="mr-2 h-4 w-4" />
               <span>{intl.formatMessage(i18n.chooseDirectory)}</span>
             </DropdownMenuItem>
@@ -305,6 +316,15 @@ export const DirSwitcher: React.FC<DirSwitcherProps> = ({
         </DropdownMenu>
         <TooltipContent side="top">{workingDir}</TooltipContent>
       </Tooltip>
+      <PathPicker
+        open={isPickerOpen}
+        title="Choose working directory"
+        verb="Use"
+        current={workingDir}
+        recent={pickerRecentDirs}
+        onPick={(dir) => void handlePathPicked(dir)}
+        onClose={() => setIsPickerOpen(false)}
+      />
     </TooltipProvider>
   );
 };

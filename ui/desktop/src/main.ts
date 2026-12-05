@@ -3,6 +3,7 @@ import {
   app,
   App,
   BrowserWindow,
+  clipboard,
   dialog,
   globalShortcut,
   ipcMain,
@@ -394,8 +395,19 @@ app.on('certificate-error', (event, _webContents, url, _error, certificate, call
   callback(verifyBackendCertificate(parsed.hostname, certificate.fingerprint));
 });
 
+// Dev mode: GOOSE_DEV_REMOTE_DEBUG_PORT opens the Chrome DevTools protocol on 127.0.0.1, so a script or an agent can
+// drive and screenshot the live window.
+if (!app.isPackaged && /^\d+$/.test(process.env.GOOSE_DEV_REMOTE_DEBUG_PORT || '')) {
+  app.commandLine.appendSwitch('remote-debugging-port', process.env.GOOSE_DEV_REMOTE_DEBUG_PORT as string);
+  app.commandLine.appendSwitch('remote-debugging-address', '127.0.0.1');
+}
+
 app.whenReady().then(() => {
   appConfig.GOOSE_LOCALE = getConfiguredGooseLocale();
+  // Dev mode runs the stock Electron.app (renamed "Goose Dev" by scripts/dev-app-name.js): give it Goose's icon.
+  if (!app.isPackaged && process.platform === 'darwin') {
+    app.dock?.setIcon(path.join(app.getAppPath(), 'src', 'images', 'icon.png'));
+  }
 });
 
 // Main-process net.fetch and renderer WebSockets: pin to the exact cert once known.
@@ -1899,6 +1911,74 @@ ipcMain.handle('directory-chooser', async () => {
     properties: ['openDirectory', 'createDirectory'],
     defaultPath: os.homedir(),
   });
+});
+
+// Path picker (ported from MD Viewer): what a typed path is, a folder's entries for completion, and a path on the
+// clipboard. Names and kinds only, never file contents.
+ipcMain.handle('path-info', (_event, p: string) => {
+  if (typeof p !== 'string' || !path.isAbsolute(p))
+    return { abs: String(p), kind: 'missing', deepest: os.homedir(), missing: '' };
+  const abs = path.resolve(p);
+  try {
+    return { abs, kind: fsSync.statSync(abs).isDirectory() ? 'dir' : 'file' };
+  } catch {
+    // Missing: the deepest folder that exists, and the first segment under it that does not.
+    let dir = abs;
+    let missing = path.basename(abs);
+    while (dir !== path.dirname(dir)) {
+      const up = path.dirname(dir);
+      missing = path.basename(dir);
+      dir = up;
+      try {
+        if (fsSync.statSync(up).isDirectory()) break;
+      } catch {
+        // keep going up
+      }
+    }
+    return { abs, kind: 'missing', deepest: dir, missing };
+  }
+});
+
+ipcMain.handle('list-dir', (_event, p: string) => {
+  if (typeof p !== 'string' || !path.isAbsolute(p)) return [];
+  let entries: fsSync.Dirent[];
+  try {
+    entries = fsSync.readdirSync(p, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const out: { name: string; dir: boolean }[] = [];
+  for (const e of entries.slice(0, 5000)) {
+    let dir = e.isDirectory();
+    if (e.isSymbolicLink()) {
+      try {
+        dir = fsSync.statSync(path.join(p, e.name)).isDirectory();
+      } catch {
+        continue;
+      }
+    }
+    out.push({ name: e.name, dir });
+  }
+  return out;
+});
+
+ipcMain.handle('home-dir', () => os.homedir());
+
+ipcMain.handle('clipboard-path', async () => {
+  const text = (await clipboard.readText()).trim();
+  return text && !text.includes('\n') && text.length < 4096 ? text : null;
+});
+
+ipcMain.handle('browse-directory', async (event, from: string | null) => {
+  const senderWindow = BrowserWindow.fromWebContents(event.sender) ?? undefined;
+  const options: OpenDialogOptions = {
+    properties: ['openDirectory', 'createDirectory'],
+    defaultPath: from && path.isAbsolute(from) && fsSync.existsSync(from) ? from : os.homedir(),
+  };
+  const result = senderWindow
+    ? await dialog.showOpenDialog(senderWindow, options)
+    : await dialog.showOpenDialog(options);
+  return result.canceled ? null : (result.filePaths[0] ?? null);
 });
 
 ipcMain.handle('add-recent-dir', (_event, dir: string) => {

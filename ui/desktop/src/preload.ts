@@ -39,6 +39,13 @@ function parseLocalStorageValue<K extends SettingKey>(
   }
 }
 
+export interface PathInfo {
+  abs: string;
+  kind: 'dir' | 'file' | 'missing';
+  deepest?: string;
+  missing?: string;
+}
+
 interface NotificationData {
   title: string;
   body: string;
@@ -180,6 +187,11 @@ type ElectronAPI = {
   addRecentDir: (dir: string) => Promise<boolean>;
   listRecentDirs: () => Promise<string[]>;
   listGitWorktreeDirs: (dir: string) => Promise<string[]>;
+  pathInfo: (p: string) => Promise<PathInfo>;
+  listDir: (p: string) => Promise<{ name: string; dir: boolean }[]>;
+  clipboardPath: () => Promise<string | null>;
+  browseDirectory: (from: string | null) => Promise<string | null>;
+  homeDir: () => Promise<string>;
   getGitBranchInfo: (dir: string) => Promise<{ branch: string } | null>;
   listGitBranches: (dir: string) => Promise<string[]>;
   switchGitBranch: (dir: string, branch: string) => Promise<{ success: boolean; error?: string }>;
@@ -341,6 +353,11 @@ const electronAPI: ElectronAPI = {
   addRecentDir: (dir: string) => ipcRenderer.invoke('add-recent-dir', dir),
   listRecentDirs: () => ipcRenderer.invoke('list-recent-dirs'),
   listGitWorktreeDirs: (dir: string) => ipcRenderer.invoke('list-git-worktree-dirs', dir),
+  pathInfo: (p: string) => ipcRenderer.invoke('path-info', p),
+  listDir: (p: string) => ipcRenderer.invoke('list-dir', p),
+  clipboardPath: () => ipcRenderer.invoke('clipboard-path'),
+  browseDirectory: (from: string | null) => ipcRenderer.invoke('browse-directory', from),
+  homeDir: () => ipcRenderer.invoke('home-dir'),
   getGitBranchInfo: (dir: string) => ipcRenderer.invoke('get-git-branch-info', dir),
   listGitBranches: (dir: string) => ipcRenderer.invoke('list-git-branches', dir),
   switchGitBranch: (dir: string, branch: string) =>
